@@ -21,8 +21,46 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   max: 5,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000
+  connectionTimeoutMillis: 4000
 });
+
+let dbReady = false;
+let retryTimer;
+let retryDelay = 1000;
+let initializing = false;
+
+function isConnectionError(error) {
+  const code = String(error?.code || '');
+  return /^(08|57P0[123])/.test(code) ||
+    ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code) ||
+    /connection terminated|timeout exceeded when trying to connect|connection timeout/i.test(error?.message || '');
+}
+
+function scheduleDbRetry() {
+  if (retryTimer || initializing) return;
+  retryTimer = setTimeout(() => {
+    retryTimer = undefined;
+    void initializeDatabase();
+  }, retryDelay);
+  retryTimer.unref();
+  retryDelay = Math.min(retryDelay * 2, 60000);
+}
+
+function markDbUnavailable(error) {
+  dbReady = false;
+  console.warn('Analytics database unavailable:', error?.code || 'connection_error');
+  scheduleDbRetry();
+}
+
+pool.on('error', markDbUnavailable);
+
+function requireDatabase(_req, res, next) {
+  if (!dbReady) {
+    res.set('Retry-After', '30');
+    return res.status(503).json({ error: 'database_unavailable' });
+  }
+  next();
+}
 
 const app = express();
 app.disable('x-powered-by');
@@ -90,7 +128,9 @@ async function requireAdmin(req, res, next) {
   }
 }
 
-app.get('/health', async (_req, res, next) => {
+app.get('/live', (_req, res) => res.json({ status: 'ok' }));
+
+app.get('/health', requireDatabase, async (_req, res, next) => {
   try {
     await pool.query('SELECT 1');
     res.json({ status: 'ok' });
@@ -99,7 +139,7 @@ app.get('/health', async (_req, res, next) => {
   }
 });
 
-app.post('/api/pageviews', requireAllowedOrigin, async (req, res, next) => {
+app.post('/api/pageviews', requireAllowedOrigin, requireDatabase, async (req, res, next) => {
   const pagePath = normalizePortfolioPath(req.body && req.body.path);
   const ip = forwardedClientIp(req.get('x-forwarded-for'), req.socket.remoteAddress);
   if (!pagePath || !ip) return res.status(400).json({ error: 'invalid_request' });
@@ -111,7 +151,7 @@ app.post('/api/pageviews', requireAllowedOrigin, async (req, res, next) => {
   }
 });
 
-app.post('/api/auth/login', requireAllowedOrigin, loginRateLimit, async (req, res, next) => {
+app.post('/api/auth/login', requireAllowedOrigin, requireDatabase, loginRateLimit, async (req, res, next) => {
   const password = req.body && req.body.password;
   if (!verifyPassword(password, process.env.ADMIN_PASSWORD_SCRYPT)) {
     recordFailedLogin(req.loginRateKey);
@@ -180,7 +220,7 @@ async function enrichRecentLogs(rows) {
   }));
 }
 
-app.get('/api/admin/stats', requireAllowedOrigin, requireAdmin, async (_req, res, next) => {
+app.get('/api/admin/stats', requireAllowedOrigin, requireDatabase, requireAdmin, async (_req, res, next) => {
   try {
     const [totals, logs] = await Promise.all([
       pool.query(`
@@ -218,7 +258,15 @@ app.get('/api/admin/stats', requireAllowedOrigin, requireAdmin, async (_req, res
 });
 
 app.use((error, _req, res, _next) => {
-  console.error(error && error.message ? error.message : 'Unhandled server error');
+  if (isConnectionError(error)) {
+    markDbUnavailable(error);
+    if (!res.headersSent) {
+      res.set('Retry-After', '30');
+      return res.status(503).json({ error: 'database_unavailable' });
+    }
+    return;
+  }
+  console.error(error && error.code ? error.code : 'Unhandled server error');
   if (!res.headersSent) {
     const badJson = error && error.type === 'entity.parse.failed';
     res.status(badJson ? 400 : 500).json({ error: badJson ? 'invalid_json' : 'server_error' });
@@ -228,7 +276,23 @@ app.use((error, _req, res, _next) => {
 async function migrate() {
   const sql = fs.readFileSync(path.join(__dirname, 'migrations', '001_init.sql'), 'utf8');
   await pool.query(sql);
-  await cleanupExpiredData();
+}
+
+async function initializeDatabase() {
+  if (initializing || dbReady) return;
+  initializing = true;
+  try {
+    await migrate();
+    await cleanupExpiredData();
+    dbReady = true;
+    retryDelay = 1000;
+    console.log('Analytics database initialized');
+  } catch (error) {
+    console.warn('Analytics database initialization failed:', error?.code || 'database_error');
+  } finally {
+    initializing = false;
+    if (!dbReady) scheduleDbRetry();
+  }
 }
 
 async function cleanupExpiredData() {
@@ -245,8 +309,9 @@ async function cleanupExpiredData() {
          SELECT 1 FROM page_views WHERE page_views.ip_address = ip_network_cache.ip_address
        )
   `);
+  // Keep historical visit totals even when internal IP addresses are removed.
   await pool.query(`
-    DELETE FROM page_views
+    UPDATE page_views SET ip_address = NULL
     WHERE ip_address <<= inet '10.0.0.0/8'
        OR ip_address <<= inet '172.16.0.0/12'
        OR ip_address <<= inet '192.168.0.0/16'
@@ -261,12 +326,17 @@ async function start() {
   for (const key of ['DATABASE_URL', 'ADMIN_PASSWORD_SCRYPT', 'BOOK_CONTENT_KEY']) {
     if (!process.env[key]) throw new Error(`Missing required environment variable: ${key}`);
   }
-  await migrate();
+  const server = app.listen(PORT, '0.0.0.0', () => console.log(`Analytics API listening on ${PORT}`));
+  void initializeDatabase();
   const cleanupTimer = setInterval(() => {
-    cleanupExpiredData().catch((error) => console.error(error && error.message ? error.message : 'Cleanup failed'));
+    if (!dbReady) return;
+    cleanupExpiredData().catch((error) => {
+      if (isConnectionError(error)) markDbUnavailable(error);
+      else console.error('Analytics maintenance failed:', error?.code || 'database_error');
+    });
   }, 24 * 60 * 60 * 1000);
   cleanupTimer.unref();
-  app.listen(PORT, '0.0.0.0', () => console.log(`Analytics API listening on ${PORT}`));
+  return server;
 }
 
 if (require.main === module) {
