@@ -17,8 +17,10 @@ const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'https://kksh0379.github.io
 const SESSION_TTL_MINUTES = 30;
 const IP_RETENTION_DAYS = 90;
 
+// Keep the legacy database configuration intact while using the new analytics database.
+const databaseUrl = process.env.NEON_DATABASE_URL || process.env.DATABASE_URL;
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
+  connectionString: databaseUrl,
   max: 5,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 4000
@@ -323,7 +325,8 @@ async function cleanupExpiredData() {
 }
 
 async function start() {
-  for (const key of ['DATABASE_URL', 'ADMIN_PASSWORD_SCRYPT', 'BOOK_CONTENT_KEY']) {
+  if (!databaseUrl) throw new Error('Missing required environment variable: NEON_DATABASE_URL or DATABASE_URL');
+  for (const key of ['ADMIN_PASSWORD_SCRYPT', 'BOOK_CONTENT_KEY']) {
     if (!process.env[key]) throw new Error(`Missing required environment variable: ${key}`);
   }
   const server = app.listen(PORT, '0.0.0.0', () => console.log(`Analytics API listening on ${PORT}`));
